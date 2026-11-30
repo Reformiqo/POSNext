@@ -379,10 +379,63 @@ def get_sales_persons(pos_profile=None):
 			limit_page_length=0,
 		)
 
+		# Flag the Sales Person of the logged-in POS user so the payment
+		# dialog can pre-select it (the cashier can still change it).
+		default_sp = _get_default_sales_person(pos_profile, sales_persons)
+		for sp in sales_persons:
+			sp["is_default"] = 1 if sp.name == default_sp else 0
+
 		return sales_persons
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "Get Sales Persons Error")
 		return []
+
+
+def _get_default_sales_person(pos_profile, sales_persons):
+	"""Resolve the Sales Person of the session user for this POS Profile.
+
+	Order:
+	1. The Sales Person set against the user in the POS Profile's
+	   "Applicable for Users" table (custom field ``custom_sales_person``).
+	2. The Sales Person linked to the user's Employee record.
+	3. The Sales Person whose name equals the user's full name.
+	4. The POS Profile's Default Sales Person (``custom_default_sales_person``).
+
+	Only Sales Persons present in ``sales_persons`` (enabled, non-group) qualify.
+	"""
+	allowed = {sp.name for sp in sales_persons}
+	if not allowed:
+		return None
+
+	user = frappe.session.user
+
+	if pos_profile and frappe.db.has_column("POS Profile User", "custom_sales_person"):
+		sp = frappe.db.get_value(
+			"POS Profile User",
+			{"parent": pos_profile, "parenttype": "POS Profile", "user": user},
+			"custom_sales_person",
+		)
+		if sp in allowed:
+			return sp
+
+	employee = frappe.db.get_value("Employee", {"user_id": user}, "name")
+	if employee:
+		for sp in sales_persons:
+			if sp.employee == employee:
+				return sp.name
+
+	full_name = (frappe.db.get_value("User", user, "full_name") or "").strip().lower()
+	if full_name:
+		for sp in sales_persons:
+			if (sp.sales_person_name or sp.name or "").strip().lower() == full_name:
+				return sp.name
+
+	if pos_profile and frappe.db.has_column("POS Profile", "custom_default_sales_person"):
+		sp = frappe.db.get_value("POS Profile", pos_profile, "custom_default_sales_person")
+		if sp in allowed:
+			return sp
+
+	return None
 
 
 @frappe.whitelist()

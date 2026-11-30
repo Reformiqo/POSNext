@@ -2479,6 +2479,7 @@ const salesPersonsResource = createResource({
 		const persons = data?.message || data || [];
 		salesPersons.value = persons;
 		loadingSalesPersons.value = false;
+		applyDefaultSalesPerson();
 		// Cache for offline use
 		if (persons.length > 0 && props.posProfile) {
 			const personsWithProfile = persons.map((p) => ({
@@ -2583,6 +2584,14 @@ function clearSalesPersons() {
 	salesPersonSearch.value = "";
 }
 
+// Pre-select the logged-in user's Sales Person (flagged is_default by the
+// server) when nothing is selected yet. The cashier can still change it.
+function applyDefaultSalesPerson() {
+	if (!settingsStore.enableSalesPersons || selectedSalesPersons.value.length > 0) return;
+	const person = salesPersons.value.find((p) => p.is_default);
+	if (person) addSalesPerson(person);
+}
+
 // Force re-fetch sales persons — from server when online, from cache when offline
 async function refreshSalesPersons() {
 	if (loadingSalesPersons.value) return;
@@ -2595,6 +2604,7 @@ async function refreshSalesPersons() {
 			salesPersons.value = [];
 		}
 		loadingSalesPersons.value = false;
+		applyDefaultSalesPerson();
 	} else {
 		salesPersonsResource.fetch();
 	}
@@ -3015,6 +3025,7 @@ watch(show, (newVal) => {
 		}
 		selectedSalesPersons.value = [];
 		salesPersonSearch.value = "";
+		applyDefaultSalesPerson();
 		applyWriteOff.value = false; // Reset write-off state
 		// Set default delivery date to today for Sales Orders
 		deliveryDate.value = isSalesOrder.value ? today : "";
