@@ -18,7 +18,9 @@ import {
 import { syncCartFreeItems } from "@/utils/gwpSameItemFreeRows";
 import { offlineState } from "@/utils/offline/offlineState";
 import {
+	clearPromotionDiscount,
 	isFreePromoRow,
+	isOfferUomEligible,
 	scaleRateForUomChange,
 	shouldPreserveRateOnUomChange,
 } from "@/utils/uomPricingLock";
@@ -452,8 +454,13 @@ export const usePOSCartStore = defineStore("posCart", () => {
 				item.free_qty = Number.parseFloat(serverItem.free_qty) || 0;
 				item.gwp_free_qty = Number.parseFloat(serverItem.gwp_free_qty) || 0;
 				hasDiscounts = discountPct > 0 || discountAmt > 0;
+			} else {
+				// The server is the authority for Pricing Rule discounts. If it no
+				// longer applies a rule to this line (e.g. the rule is for UOM "Nos"
+				// and the line was switched to "Box"), drop the stale discount.
+				// A manual cashier discount (no pricing_rules) is preserved.
+				clearPromotionDiscount(item);
 			}
-			// Otherwise preserve existing manual discount
 
 			if (serverItem.is_already_discounted !== undefined) {
 				item.is_already_discounted = serverItem.is_already_discounted ? 1 : 0;
@@ -963,8 +970,9 @@ export const usePOSCartStore = defineStore("posCart", () => {
 
 				if (offer.apply_on === "Item Code") {
 					const eligibleCodes = offer.eligible_items || [];
-					eligibleItems = invoiceItems.value.filter((item) =>
-						eligibleCodes.includes(item.item_code)
+					eligibleItems = invoiceItems.value.filter(
+						(item) =>
+							eligibleCodes.includes(item.item_code) && isOfferUomEligible(offer, item)
 					);
 				} else if (offer.apply_on === "Item Group") {
 					const eligibleGroups = offer.eligible_item_groups || [];
@@ -1429,6 +1437,12 @@ export const usePOSCartStore = defineStore("posCart", () => {
 			);
 			return;
 		}
+
+		// Pricing Rules can be UOM-specific: drop the previous UOM's rule discount
+		// so the line is priced cleanly for the new UOM. Offer processing then
+		// runs again (the cart watcher tracks uom) and re-applies a rule only if
+		// one matches the new UOM — same as the Sales Invoice desk form.
+		clearPromotionDiscount(cartItem);
 
 		const pricing = await resolveUomPricing(cartItem, newUom, conversionFactor, qty);
 		cartItem.rate = pricing.rate;

@@ -8,7 +8,7 @@ This module provides a clean API for retrieving promotional offers from both
 Promotional Schemes and standalone Pricing Rules.
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional
 
 import frappe
@@ -55,6 +55,8 @@ class OfferEligibility:
 	items: list[str]
 	item_groups: list[str]
 	brands: list[str]
+	# item_code -> UOMs set on the Pricing Rule Item Code rows (empty = any UOM)
+	item_uoms: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -84,6 +86,9 @@ class Offer:
 	eligible_items: list[str]
 	eligible_item_groups: list[str]
 	eligible_brands: list[str]
+	# item_code -> UOMs the rule applies to (empty / missing = any UOM).
+	# Lets the offline engine respect UOM-specific Pricing Rules.
+	eligible_item_uoms: dict[str, list[str]] = field(default_factory=dict)
 	# Free item fields for product discounts
 	free_item: str | None = None
 	free_qty: float = 0
@@ -121,7 +126,7 @@ class EligibilityFetcher:
 		if not parent_names:
 			return {}
 
-		items_map = EligibilityFetcher._fetch_items(parent_names)
+		items_map, item_uoms_map = EligibilityFetcher._fetch_items(parent_names)
 		item_groups_map = EligibilityFetcher._fetch_item_groups(parent_names)
 		brands_map = EligibilityFetcher._fetch_brands(parent_names)
 
@@ -132,22 +137,28 @@ class EligibilityFetcher:
 				items=items_map.get(parent, []),
 				item_groups=item_groups_map.get(parent, []),
 				brands=brands_map.get(parent, []),
+				item_uoms=item_uoms_map.get(parent, {}),
 			)
 
 		return eligibility
 
 	@staticmethod
-	def _fetch_items(parent_names: list[str]) -> dict[str, list[str]]:
+	def _fetch_items(
+		parent_names: list[str],
+	) -> tuple[dict[str, list[str]], dict[str, dict[str, list[str]]]]:
 		"""
 		Fetch item codes for given parents, expanding template items to include variants.
 
 		When a pricing rule is created for a template item (has_variants=1), this method
 		automatically includes all its variant items in the eligible items list.
 		This ensures offers work correctly when variants are added to cart.
+
+		Also returns, per parent, the UOMs set on each item row (item_code -> UOMs).
+		A row without a UOM applies to every UOM, so that item gets no entry.
 		"""
 		results = frappe.db.sql(
 			"""
-			SELECT parent, item_code
+			SELECT parent, item_code, uom
 			FROM `tabPricing Rule Item Code`
 			WHERE parent IN %s
 		""",
@@ -156,7 +167,7 @@ class EligibilityFetcher:
 		)
 
 		if not results:
-			return {}
+			return {}, {}
 
 		# Collect all unique item codes
 		all_item_codes = list({row["item_code"] for row in results})
@@ -179,6 +190,8 @@ class EligibilityFetcher:
 
 		# Build items map, expanding templates to include their variants
 		items_map = {}
+		any_uom = {}  # (parent, item_code) seen on a row with no UOM
+		uom_rows = {}  # (parent, item_code) -> UOMs
 		for row in results:
 			parent = row["parent"]
 			item_code = row["item_code"]
@@ -186,10 +199,25 @@ class EligibilityFetcher:
 			items_map.setdefault(parent, []).append(item_code)
 
 			# If this item is a template, also add all its variants
+			codes = [item_code, *variants_map.get(item_code, [])]
 			if item_code in variants_map:
 				items_map[parent].extend(variants_map[item_code])
 
-		return items_map
+			for code in codes:
+				key = (parent, code)
+				if row.get("uom"):
+					uoms = uom_rows.setdefault(key, [])
+					if row["uom"] not in uoms:
+						uoms.append(row["uom"])
+				else:
+					any_uom[key] = True
+
+		item_uoms_map = {}
+		for (parent, code), uoms in uom_rows.items():
+			if not any_uom.get((parent, code)):
+				item_uoms_map.setdefault(parent, {})[code] = uoms
+
+		return items_map, item_uoms_map
 
 	@staticmethod
 	def _fetch_item_groups(parent_names: list[str]) -> dict[str, list[str]]:
@@ -309,11 +337,13 @@ class OfferBuilder:
 
 		# Extract eligibility based on apply_on
 		eligible_items = []
+		eligible_item_uoms = {}
 		eligible_item_groups = []
 		eligible_brands = []
 
 		if rule["apply_on"] == ApplyOn.ITEM_CODE:
 			eligible_items = eligibility.items
+			eligible_item_uoms = eligibility.item_uoms
 		elif rule["apply_on"] == ApplyOn.ITEM_GROUP:
 			eligible_item_groups = eligibility.item_groups
 		elif rule["apply_on"] == ApplyOn.BRAND:
@@ -346,6 +376,7 @@ class OfferBuilder:
 			eligible_items=eligible_items,
 			eligible_item_groups=eligible_item_groups,
 			eligible_brands=eligible_brands,
+			eligible_item_uoms=eligible_item_uoms,
 			# Free item fields for product discounts
 			free_item=slab.get("free_item") if not is_price_discount else None,
 			free_qty=flt(slab.get("free_qty", 0)) if not is_price_discount else 0,
@@ -366,11 +397,13 @@ class OfferBuilder:
 
 		# Extract eligibility based on apply_on
 		eligible_items = []
+		eligible_item_uoms = {}
 		eligible_item_groups = []
 		eligible_brands = []
 
 		if rule["apply_on"] == ApplyOn.ITEM_CODE:
 			eligible_items = eligibility.items
+			eligible_item_uoms = eligibility.item_uoms
 		elif rule["apply_on"] == ApplyOn.ITEM_GROUP:
 			eligible_item_groups = eligibility.item_groups
 		elif rule["apply_on"] == ApplyOn.BRAND:
@@ -400,6 +433,7 @@ class OfferBuilder:
 			eligible_items=eligible_items,
 			eligible_item_groups=eligible_item_groups,
 			eligible_brands=eligible_brands,
+			eligible_item_uoms=eligible_item_uoms,
 			one_time_per_customer=1 if rule.get("one_time_per_customer") else 0,
 		)
 
